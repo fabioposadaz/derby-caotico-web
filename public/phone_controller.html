@@ -59,6 +59,7 @@
   }
   .btn-primary:active { transform: scale(0.98); }
   .err-msg { color: #fca5a5; font-size: 13px; font-weight: 700; margin-top: 10px; min-height: 18px; }
+  .info-msg { color: #fde047; }
 
   /* HEADER & KPI */
   .topbar {
@@ -67,7 +68,12 @@
     padding: 10px 12px 8px;
   }
   .top-row { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; gap: 8px; }
-  .player-pill { font-weight: 800; font-size: 14px; display: flex; align-items: center; gap: 6px; }
+  .player-pill { font-weight: 800; font-size: 14px; display: flex; align-items: center; gap: 6px; min-width: 0; }
+  .btn-exit-mini {
+    background: rgba(255,255,255,0.08); border: 1px solid var(--border);
+    color: var(--muted); font-size: 10px; font-weight: 800;
+    padding: 3px 7px; border-radius: 7px; cursor: pointer; flex-shrink: 0;
+  }
   .phase-pill {
     font-size: 11px; font-weight: 800; padding: 4px 10px; border-radius: 999px;
     background: rgba(56,189,248,0.16); color: var(--blue); white-space: nowrap;
@@ -75,6 +81,21 @@
   .phase-pill.open { background: rgba(34,197,94,0.2); color: #86efac; }
   .phase-pill.closed { background: rgba(239,68,68,0.22); color: #fca5a5; }
   .phase-pill.finished { background: rgba(250,204,21,0.2); color: var(--gold); }
+
+  /* RECONEXIÓN */
+  .reconn-strip {
+    margin-bottom: 7px; padding: 7px 10px; border-radius: 9px;
+    background: rgba(245,158,11,0.22); border: 1px solid rgba(250,204,21,0.65);
+    color: #fef08a; font-size: 12px; font-weight: 800;
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  }
+  .reconn-strip.dead {
+    background: rgba(239,68,68,0.25); border-color: rgba(239,68,68,0.75); color: #fecaca;
+  }
+  .btn-reconn {
+    background: var(--gold); color: #0f172a; border: none; border-radius: 7px;
+    padding: 4px 9px; font-size: 11px; font-weight: 900; cursor: pointer; flex-shrink: 0;
+  }
 
   .kpi-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
   .kpi {
@@ -396,15 +417,22 @@
     <h1>¡Entra a la Sala!</h1>
     <p>Apuesta en vivo, haz Cash-Out y lanza cartas desde tu celular.</p>
     <input id="nameInput" class="input-box" type="text" maxlength="16" placeholder="Tu nombre o apodo">
-    <button class="btn-primary" onclick="joinGame()">ENTRAR A JUGAR</button>
+    <button id="btnJoin" class="btn-primary" onclick="joinGame()">ENTRAR A JUGAR</button>
     <div id="loginErr" class="err-msg"></div>
   </div>
 
   <!-- MAIN APP -->
   <div id="appView" class="hidden" style="display:flex;flex-direction:column;flex:1;">
     <div class="topbar">
+      <div id="reconnStrip" class="reconn-strip hidden">
+        <span id="reconnTxt">🔄 Reconectando con la sala...</span>
+        <button class="btn-reconn" onclick="pollState(true)">Reintentar</button>
+      </div>
       <div class="top-row">
-        <div class="player-pill">👤 <span id="hdrName">Jugador</span></div>
+        <div class="player-pill">
+          👤 <span id="hdrName">Jugador</span>
+          <button class="btn-exit-mini" onclick="leaveRoom()">Salir</button>
+        </div>
         <div id="hdrPhase" class="phase-pill">LOBBY</div>
       </div>
       <div class="kpi-grid">
@@ -565,6 +593,24 @@ const CARD_INFO = {
   roulette:    { name: "Ruleta Loca", desc: "Sprint a un animal azar",  needsTarget: false }
 };
 
+function readCookie(name) {
+  const m = new RegExp("(?:^|;\\s*)" + name + "=([^;]+)").exec(document.cookie || "");
+  return m ? decodeURIComponent(m[1]) : "";
+}
+
+function detectRoomCode() {
+  const urlCode = (new URLSearchParams(location.search).get("sala") || "").trim().toUpperCase();
+  if (urlCode) return urlCode;
+  const cookieCode = (readCookie("sala") || "").trim().toUpperCase();
+  if (cookieCode) return cookieCode;
+  const savedTs = parseInt(localStorage.getItem("derby_sala_ts") || "0", 10);
+  if (Date.now() - savedTs < 4 * 60 * 60 * 1000) {
+    return (localStorage.getItem("derby_sala") || "").trim().toUpperCase();
+  }
+  return "";
+}
+
+let roomCode = detectRoomCode();
 let playerName = localStorage.getItem("derby_name") || "";
 let betAmount = 200;
 let betType = "win";
@@ -576,6 +622,10 @@ let inspectedPlayer = null;
 let toastTimer = null;
 let vibAlarmFiredRound = -1;
 let vibClosedFiredRound = -1;
+let failStreak = 0;
+let wasDisconnected = false;
+let pollInFlight = false;
+let joinedAt = 0;
 
 if (playerName) document.getElementById("nameInput").value = playerName;
 
@@ -595,30 +645,127 @@ function showToast(msg) {
   toastTimer = setTimeout(() => el.classList.add("hidden"), 2500);
 }
 
-async function api(url) {
-  const r = await fetch(url);
-  return await r.json();
+function withSala(url) {
+  if (!roomCode) return url;
+  return url + (url.includes("?") ? "&" : "?") + "sala=" + encodeURIComponent(roomCode);
 }
 
-async function joinGame() {
-  const inp = document.getElementById("nameInput").value.trim();
-  if (!inp) { document.getElementById("loginErr").textContent = "Escribe tu nombre primero."; return; }
+async function api(url) {
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), 5000);
   try {
+    const headers = roomCode ? { "X-Sala": roomCode } : {};
+    const r = await fetch(withSala(url), { headers, cache: "no-store", signal: ctrl.signal });
+    return await r.json();
+  } finally {
+    clearTimeout(t);
+  }
+}
+
+function findPlayerKey(players, name) {
+  if (!players || !name) return null;
+  if (players[name]) return name;
+  const low = name.trim().toLowerCase();
+  return Object.keys(players).find(k => k.trim().toLowerCase() === low) || null;
+}
+
+function enterAppUI(name, toastMsg) {
+  playerName = name;
+  joinedAt = Date.now();
+  localStorage.setItem("derby_name", playerName);
+  if (roomCode) {
+    localStorage.setItem("derby_sala", roomCode);
+    localStorage.setItem("derby_sala_ts", String(Date.now()));
+    localStorage.setItem("derby_active_sala", roomCode);
+  }
+  document.getElementById("hdrName").textContent = playerName;
+  document.getElementById("loginView").classList.add("hidden");
+  document.getElementById("appView").classList.remove("hidden");
+  if (toastMsg) showToast(toastMsg);
+}
+
+function leaveRoom(noticeMsg = "", isInfo = false) {
+  localStorage.removeItem("derby_active_sala");
+  clearSelection();
+  closeInspector();
+  setReconnBanner(null);
+  document.getElementById("vipModal").classList.add("hidden");
+  document.getElementById("appView").classList.add("hidden");
+  document.getElementById("loginView").classList.remove("hidden");
+  const errEl = document.getElementById("loginErr");
+  errEl.textContent = noticeMsg;
+  errEl.classList.toggle("info-msg", isInfo);
+  document.getElementById("nameInput").value = playerName;
+}
+
+function setReconnBanner(mode, msg) {
+  const strip = document.getElementById("reconnStrip");
+  const txt = document.getElementById("reconnTxt");
+  if (!mode) {
+    strip.classList.add("hidden");
+    strip.classList.remove("dead");
+    return;
+  }
+  txt.textContent = msg;
+  strip.classList.toggle("dead", mode === "dead");
+  strip.classList.remove("hidden");
+}
+
+async function joinGame(isAuto = false) {
+  const inp = (isAuto ? playerName : document.getElementById("nameInput").value).trim();
+  const errEl = document.getElementById("loginErr");
+  errEl.classList.remove("info-msg");
+  if (!inp) {
+    if (!isAuto) errEl.textContent = "Escribe tu nombre primero.";
+    return false;
+  }
+  if (!isAuto) errEl.textContent = "Conectando...";
+
+  try {
+    // 1. Si el jugador ya existe en la sala actual, reconectar directo aunque la partida ya haya empezado
+    const st = await api("/api/state");
+    if (st && st.noRoom) {
+      if (!isAuto) errEl.textContent = st.msg || "Sala no encontrada. Escanea el QR otra vez.";
+      return false;
+    }
+    if (st && st.players) {
+      const existingKey = findPlayerKey(st.players, inp);
+      if (existingKey) {
+        enterAppUI(existingKey, isAuto ? `🔄 Reconectado como ${existingKey}` : `¡De vuelta, ${existingKey}!`);
+        applyState(st);
+        return true;
+      }
+    }
+
+    // 2. Si aún no existe en la sala, hacer join normal
     const res = await api(`/api/join?name=${encodeURIComponent(inp)}`);
     if (!res.ok) {
-      document.getElementById("loginErr").textContent = res.msg || "No se pudo entrar";
-      return;
+      if (!isAuto) errEl.textContent = res.msg || "No se pudo entrar";
+      return false;
     }
-    playerName = inp;
-    localStorage.setItem("derby_name", playerName);
-    document.getElementById("hdrName").textContent = playerName;
-    document.getElementById("loginView").classList.add("hidden");
-    document.getElementById("appView").classList.remove("hidden");
-    showToast(res.msg || "¡Bienvenido!");
-    pollState();
+    errEl.textContent = "";
+    enterAppUI(inp, isAuto ? `🔄 Reconectado como ${inp}` : (res.msg || "¡Bienvenido!"));
+    pollState(true);
+    return true;
   } catch (e) {
-    document.getElementById("loginErr").textContent = "Error de conexión con la TV.";
+    if (!isAuto) errEl.textContent = "Error de conexión con la TV.";
+    return false;
   }
+}
+
+async function tryAutoReconnect() {
+  if (!playerName || !roomCode) return;
+  try {
+    const st = await api("/api/state");
+    if (!st || st.noRoom || !st.players) return;
+
+    // Solo entra directo si sigue inscrito en la partida/lobby actual
+    const existingKey = findPlayerKey(st.players, playerName);
+    if (existingKey) {
+      enterAppUI(existingKey, `🔄 Reconectado como ${existingKey}`);
+      applyState(st);
+    }
+  } catch (e) {}
 }
 
 async function toggleReady() {
@@ -627,7 +774,7 @@ async function toggleReady() {
   const nextReady = me && me.ready ? 0 : 1;
   const res = await api(`/api/ready?name=${encodeURIComponent(playerName)}&ready=${nextReady}`);
   showToast(res.msg || (nextReady ? "¡Listo!" : "Cancelado"));
-  pollState();
+  pollState(true);
 }
 
 function getMyBalance() {
@@ -793,21 +940,21 @@ async function confirmSelection() {
   if (res.ok) vibrate(35);
   showToast(res.msg || (res.ok ? "¡Apuesta confirmada!" : "No se pudo apostar"));
   if (res.ok) clearSelection();
-  pollState();
+  pollState(true);
 }
 
 async function doCashOut(ticketId) {
   const res = await api(`/api/cashout?name=${encodeURIComponent(playerName)}&ticket=${ticketId}`);
   if (res.ok) vibrate([40, 40, 40]);
   showToast(res.msg || "Cash-Out");
-  pollState();
+  pollState(true);
 }
 
 async function pickVip(perkId) {
   const res = await api(`/api/vip?name=${encodeURIComponent(playerName)}&perk=${encodeURIComponent(perkId)}`);
   showToast(res.msg || "VIP activado");
   document.getElementById("vipModal").classList.add("hidden");
-  pollState();
+  pollState(true);
 }
 
 function clickCard(cardId) {
@@ -833,7 +980,7 @@ async function sendCard(cardId, targetId) {
   const res = await api(`/api/card?name=${encodeURIComponent(playerName)}&card=${encodeURIComponent(cardId)}&target=${targetId}`);
   if (res.ok) vibrate(60);
   showToast(res.msg || "Carta usada");
-  pollState();
+  pollState(true);
 }
 
 function openInspector(targetName) {
@@ -856,7 +1003,6 @@ function renderMainBetBanner(st, me) {
     return;
   }
 
-  // Elegir la apuesta activa con mayor monto (desempate por mayor pago potencial)
   const mainT = [...active].sort((a, b) => (b.amount - a.amount) || (b.amount * b.odds - a.amount * a.odds))[0];
   const match = String(mainT.label || "").match(/^#(\d+)/);
   let metaHtml = `Apostado $${mainT.amount} • Cobras $${Math.round(mainT.amount * mainT.odds)}`;
@@ -951,7 +1097,7 @@ function renderRacers(st) {
     let odds = r[betType] ?? r.win;
     if (doubleEdge) odds = Math.round((odds + 2.0) * 10) / 10;
     const isSel = selectedBet && selectedBet.kind === "racer" && selectedBet.racerId === r.id;
-    const faceHtml = r.hasFace ? `<img class="face" src="/img/face?racer=${r.id}&v=${st.faceVer}">` : "";
+    const faceHtml = r.hasFace ? `<img class="face" src="${withSala(`/img/face?racer=${r.id}&v=${st.faceVer}`)}">` : "";
     return `
       <div class="racer-card ${isSel ? 'selected' : ''} ${closed ? 'disabled' : ''}" onclick="selectRacer(${r.id})">
         <div class="rc-top">
@@ -960,7 +1106,7 @@ function renderRacers(st) {
         </div>
         <div class="rc-art">
           ${isSel ? '<span class="rc-check">✓ ELEGIDO</span>' : ''}
-          <img class="animal" src="/img/animal?name=${r.res}">
+          <img class="animal" src="${withSala(`/img/animal?name=${r.res}`)}">
           ${faceHtml}
         </div>
         <div class="rc-name">#${r.id} ${r.name}</div>
@@ -1051,7 +1197,7 @@ function renderCardsAndVips(st, me) {
       const info = CARD_INFO[cid] || { name: cid, desc: "" };
       return `
         <div class="action-card" onclick="clickCard('${cid}')">
-          <img src="/img/card?name=${cid}">
+          <img src="${withSala(`/img/card?name=${cid}`)}">
           <div class="cn">${info.name}</div>
           <div class="cd">${info.desc}</div>
         </div>`;
@@ -1199,68 +1345,125 @@ function renderVipModal(st, me) {
   }
 }
 
-async function pollState() {
-  if (!playerName) return;
+function applyState(st) {
+  lastState = st;
+  const realKey = findPlayerKey(st.players, playerName);
+  if (realKey && realKey !== playerName) {
+    playerName = realKey;
+    localStorage.setItem("derby_name", playerName);
+    document.getElementById("hdrName").textContent = playerName;
+  }
+  const me = st.players?.[playerName];
+
+  // Si el Host reinició a una Nueva Partida y vació la lista, devolver limpio al login
+  if (st.phase === "Lobby" && !me && Date.now() - joinedAt > 2000) {
+    leaveRoom("🏁 ¡Nueva partida lista! Toca ENTRAR si sigues jugando.", true);
+    return;
+  }
+
+  const maxT = getMyMaxTickets(st, me);
+
+  const ph = document.getElementById("hdrPhase");
+  const labels = {
+    Lobby: "LOBBY",
+    Countdown: `R${st.round}/${st.totalRounds} • SALIDA`,
+    BettingOpen: `R${st.round}/${st.totalRounds} • ABIERTAS (${st.leadPct}%)`,
+    BettingClosed: `R${st.round}/${st.totalRounds} • ¡NO VA MÁS!`,
+    Finished: `R${st.round}/${st.totalRounds} • FINALIZADA`
+  };
+  ph.textContent = labels[st.phase] || st.phase;
+  ph.className = "phase-pill " + (st.phase === "BettingOpen" ? "open" : st.phase === "BettingClosed" ? "closed" : st.phase === "Finished" ? "finished" : "");
+
+  // Alarma pre-Línea Roja (65% -> 70%) + vibración háptica
+  const isRedAlarm = st.phase === "BettingOpen" && (st.leadPct || 0) >= 65;
+  document.getElementById("redAlarmStrip").classList.toggle("hidden", !isRedAlarm);
+  if (isRedAlarm && vibAlarmFiredRound !== st.round) {
+    vibAlarmFiredRound = st.round;
+    vibrate([80, 60, 80]);
+  }
+  if (st.phase === "BettingClosed" && vibClosedFiredRound !== st.round) {
+    vibClosedFiredRound = st.round;
+    vibrate(180);
+  }
+
+  if (me) {
+    document.getElementById("kpiBal").textContent = `$${me.balance}`;
+    document.getElementById("kpiStake").textContent = `$${me.staked}`;
+    document.getElementById("kpiPot").textContent = `$${me.potential}`;
+    const netEl = document.getElementById("kpiNet");
+    netEl.textContent = `${me.matchNet >= 0 ? '+' : '-'}$${Math.abs(me.matchNet)}`;
+    netEl.className = "val " + (me.matchNet >= 0 ? "green" : "red");
+    document.getElementById("limitStrip").classList.toggle("hidden", me.ticketsCount < maxT || st.phase === "Lobby" || st.phase === "Finished");
+  }
+
+  document.getElementById("bannerStrip").textContent = st.banner || "Derby Caótico 2.5D";
+
+  renderMainBetBanner(st, me);
+  renderLobby(st, me);
+  renderBetweenRounds(st, me);
+  renderRacers(st);
+  renderCrazy(st);
+  renderTickets(st, me);
+  renderCardsAndVips(st, me);
+  renderTableTab(st);
+  renderVipModal(st, me);
+  if (inspectedPlayer) renderInspector();
+  updateBetSlip();
+}
+
+async function pollState(force = false) {
+  if (!playerName || (pollInFlight && !force)) return;
+  pollInFlight = true;
   try {
     const st = await api("/api/state");
-    lastState = st;
-    const me = st.players?.[playerName];
-    const maxT = getMyMaxTickets(st, me);
-
-    const ph = document.getElementById("hdrPhase");
-    const labels = {
-      Lobby: "LOBBY",
-      Countdown: `R${st.round}/${st.totalRounds} • SALIDA`,
-      BettingOpen: `R${st.round}/${st.totalRounds} • ABIERTAS (${st.leadPct}%)`,
-      BettingClosed: `R${st.round}/${st.totalRounds} • ¡NO VA MÁS!`,
-      Finished: `R${st.round}/${st.totalRounds} • FINALIZADA`
-    };
-    ph.textContent = labels[st.phase] || st.phase;
-    ph.className = "phase-pill " + (st.phase === "BettingOpen" ? "open" : st.phase === "BettingClosed" ? "closed" : st.phase === "Finished" ? "finished" : "");
-
-    // Alarma pre-Línea Roja (65% -> 70%) + vibración háptica
-    const isRedAlarm = st.phase === "BettingOpen" && (st.leadPct || 0) >= 65;
-    document.getElementById("redAlarmStrip").classList.toggle("hidden", !isRedAlarm);
-    if (isRedAlarm && vibAlarmFiredRound !== st.round) {
-      vibAlarmFiredRound = st.round;
-      vibrate([80, 60, 80]);
+    if (st && st.noRoom) {
+      failStreak++;
+      wasDisconnected = true;
+      setReconnBanner("dead", "⚠️ Sala cerrada o cambiada. Escanea el QR de la pantalla.");
+      return;
     }
-    if (st.phase === "BettingClosed" && vibClosedFiredRound !== st.round) {
-      vibClosedFiredRound = st.round;
-      vibrate(180);
+    if (!st || !st.phase) return;
+
+    failStreak = 0;
+    if (wasDisconnected) {
+      wasDisconnected = false;
+      setReconnBanner(null);
+      showToast("✅ Reconectado a la sala");
+    } else {
+      setReconnBanner(null);
     }
 
-    if (me) {
-      document.getElementById("kpiBal").textContent = `$${me.balance}`;
-      document.getElementById("kpiStake").textContent = `$${me.staked}`;
-      document.getElementById("kpiPot").textContent = `$${me.potential}`;
-      const netEl = document.getElementById("kpiNet");
-      netEl.textContent = `${me.matchNet >= 0 ? '+' : '-'}$${Math.abs(me.matchNet)}`;
-      netEl.className = "val " + (me.matchNet >= 0 ? "green" : "red");
-      document.getElementById("limitStrip").classList.toggle("hidden", me.ticketsCount < maxT || st.phase === "Lobby" || st.phase === "Finished");
+    applyState(st);
+  } catch (e) {
+    failStreak++;
+    if (failStreak >= 2) {
+      wasDisconnected = true;
+      setReconnBanner("warn", "🔄 Reconectando con la sala...");
     }
-
-    document.getElementById("bannerStrip").textContent = st.banner || "Derby Caótico 2.5D";
-
-    renderMainBetBanner(st, me);
-    renderLobby(st, me);
-    renderBetweenRounds(st, me);
-    renderRacers(st);
-    renderCrazy(st);
-    renderTickets(st, me);
-    renderCardsAndVips(st, me);
-    renderTableTab(st);
-    renderVipModal(st, me);
-    if (inspectedPlayer) renderInspector();
-    updateBetSlip();
-  } catch (e) {}
+  } finally {
+    pollInFlight = false;
+  }
 }
+
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && playerName && !document.getElementById("appView").classList.contains("hidden")) {
+    pollState(true);
+  }
+});
+window.addEventListener("online", () => {
+  if (playerName && !document.getElementById("appView").classList.contains("hidden")) {
+    pollState(true);
+  }
+});
 
 setInterval(() => {
   if (playerName && !document.getElementById("appView").classList.contains("hidden")) {
-    pollState();
+    pollState(false);
   }
 }, 450);
+
+// Auto-reconexión al abrir o recargar la página
+tryAutoReconnect();
 </script>
 </body>
 </html>

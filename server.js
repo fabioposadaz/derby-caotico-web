@@ -29,68 +29,61 @@ try {
 } catch (e) {}
 </script>`;
 
-// Hace que el juego ocupe toda la pantalla y añade botón de pantalla completa horizontal para celular/proyector
-const FULL_WINDOW = `<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+// Estilos pantalla completa + viewport móvil
+const FULL_WINDOW_HEAD = `<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
 <style>
 html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #000; touch-action: manipulation; }
 #unity-container { position: fixed !important; inset: 0 !important; transform: none !important; width: 100vw !important; height: 100vh !important; width: 100dvw !important; height: 100dvh !important; }
 canvas { position: fixed !important; left: 0 !important; top: 0 !important; width: 100% !important; height: 100% !important; max-width: none !important; max-height: none !important; display: block !important; }
 #unity-footer { display: none !important; }
 #derby-fs-btn {
-  position: fixed; right: 14px; bottom: 14px; z-index: 99999;
+  position: fixed !important; top: 14px !important; right: 14px !important; z-index: 2147483647 !important;
   background: linear-gradient(180deg, #22c55e, #15803d); color: #fff;
   border: 2px solid #facc15; border-radius: 999px;
   padding: 10px 16px; font: 700 14px/1.1 system-ui, sans-serif;
-  box-shadow: 0 6px 20px rgba(0,0,0,0.45); cursor: pointer;
+  box-shadow: 0 6px 20px rgba(0,0,0,0.55); cursor: pointer;
 }
 #derby-fs-btn.hidden { display: none !important; }
-</style>
+</style>`;
+
+// Botón inyectado directo en el <body>
+const FULL_WINDOW_BODY = `<button id="derby-fs-btn" type="button">📺 Pantalla horizontal</button>
 <script>
-window.addEventListener('DOMContentLoaded', () => {
-  const btn = document.createElement('button');
-  btn.id = 'derby-fs-btn';
-  btn.textContent = '📺 Pantalla completa horizontal';
-  document.body.appendChild(btn);
-
-  let wakeLock = null;
-  async function keepAwake() {
-    try { if ('wakeLock' in navigator) wakeLock = await navigator.wakeLock.request('screen'); } catch {}
+(function() {
+  var btn = document.getElementById('derby-fs-btn');
+  if (!btn) return;
+  var wakeLock = null;
+  function keepAwake() {
+    try { if (navigator.wakeLock) navigator.wakeLock.request('screen').then(function(w){ wakeLock = w; }).catch(function(){}); } catch(e) {}
   }
-
   function kickResize() {
-    [100, 350, 700].forEach(ms => setTimeout(() => window.dispatchEvent(new Event('resize')), ms));
+    [100, 350, 700].forEach(function(ms) { setTimeout(function() { window.dispatchEvent(new Event('resize')); }, ms); });
   }
-
   function syncBtn() {
-    const isFs = !!(document.fullscreenElement || document.webkitFullscreenElement);
+    var isFs = !!(document.fullscreenElement || document.webkitFullscreenElement);
     btn.classList.toggle('hidden', isFs);
     kickResize();
   }
-
-  btn.addEventListener('click', async () => {
-    try {
-      const el = document.documentElement;
-      if (el.requestFullscreen) await el.requestFullscreen();
-      else if (el.webkitRequestFullscreen) await el.webkitRequestFullscreen();
-    } catch {}
-    try {
-      if (screen.orientation && screen.orientation.lock) await screen.orientation.lock('landscape');
-    } catch {}
-    await keepAwake();
-    syncBtn();
+  btn.addEventListener('click', function() {
+    var el = document.documentElement;
+    var p = el.requestFullscreen ? el.requestFullscreen() : (el.webkitRequestFullscreen ? el.webkitRequestFullscreen() : null);
+    Promise.resolve(p).catch(function(){}).finally(function() {
+      try { if (screen.orientation && screen.orientation.lock) screen.orientation.lock('landscape').catch(function(){}); } catch(e) {}
+      keepAwake();
+      syncBtn();
+    });
   });
-
   document.addEventListener('fullscreenchange', syncBtn);
   document.addEventListener('webkitfullscreenchange', syncBtn);
   window.addEventListener('orientationchange', kickResize);
-});
+})();
 </script>`;
 
 function send(res, code, type, body, extra = {}) {
   res.writeHead(code, { 'Content-Type': type, ...extra });
   res.end(body);
 }
-const json = (res, ok, msg) => send(res, 200, TYPES['.json'], JSON.stringify({ ok, msg }));
+const json = (res, ok, msg, extra = {}) => send(res, 200, TYPES['.json'], JSON.stringify({ ok, msg, ...extra }));
 
 function file(res, full, extra = {}) {
   fs.stat(full, (err, stat) => {
@@ -107,11 +100,19 @@ function file(res, full, extra = {}) {
   });
 }
 
+function getRoomCode(req, url) {
+  const fromQuery = (url.searchParams.get('sala') || '').trim().toUpperCase();
+  if (fromQuery) return fromQuery;
+  const fromHeader = String(req.headers['x-sala'] || '').trim().toUpperCase();
+  if (fromHeader) return fromHeader;
+  const fromCookie = /(?:^|;\s*)sala=([A-Z0-9]+)/i.exec(req.headers.cookie || '')?.[1];
+  return (fromCookie || '').toUpperCase();
+}
+
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, 'http://x');
   const p = url.pathname;
 
-  // Healthcheck rápido para Render
   if (p === '/health') return send(res, 200, 'text/plain', 'ok');
 
   // Juego de Unity (pantalla host)
@@ -126,25 +127,38 @@ const server = http.createServer((req, res) => {
     }
     return fs.readFile(full, 'utf8', (err, html) => {
       if (err) return send(res, 404, 'text/plain; charset=utf-8', 'No encontrado: falta el build en public/juego');
-      const patched = html
-        .replace('<head>', '<head>' + JSPI_FIX)
-        .replace('</head>', FULL_WINDOW + '</head>');
-      return send(res, 200, TYPES['.html'], patched, { 'Cache-Control': 'no-cache' });
+      let patched = /<head[^>]*>/i.test(html)
+        ? html.replace(/<head[^>]*>/i, m => m + JSPI_FIX)
+        : JSPI_FIX + html;
+      patched = /<\/head>/i.test(patched)
+        ? patched.replace(/<\/head>/i, FULL_WINDOW_HEAD + '</head>')
+        : FULL_WINDOW_HEAD + patched;
+      patched = /<\/body>/i.test(patched)
+        ? patched.replace(/<\/body>/i, FULL_WINDOW_BODY + '</body>')
+        : patched + FULL_WINDOW_BODY;
+      return send(res, 200, TYPES['.html'], patched, {
+        'Cache-Control': 'no-store, no-cache, must-revalidate'
+      });
     });
   }
 
-  // Celular: el código de sala llega en el QR y queda guardado en una cookie
+  // Celular: cookie persistente de 4 horas para sobrevivir recargas o cerrar navegador
   if (p === '/' || p === '/index.html') {
-    const code = (url.searchParams.get('sala') || '').toUpperCase();
-    const extra = rooms.has(code) ? { 'Set-Cookie': `sala=${code}; Path=/; SameSite=Lax` } : {};
-    return file(res, path.join(PUBLIC, 'phone_controller.html'), { 'Cache-Control': 'no-cache', ...extra });
+    const code = (url.searchParams.get('sala') || '').trim().toUpperCase();
+    const extra = rooms.has(code)
+      ? { 'Set-Cookie': `sala=${code}; Path=/; SameSite=Lax; Max-Age=14400` }
+      : {};
+    return file(res, path.join(PUBLIC, 'phone_controller.html'), {
+      'Cache-Control': 'no-store, no-cache, must-revalidate',
+      ...extra
+    });
   }
 
-  const code = /(?:^|;\s*)sala=([A-Z0-9]+)/.exec(req.headers.cookie || '')?.[1];
+  const code = getRoomCode(req, url);
   const room = rooms.get(code);
-  if (!room) return json(res, false, 'Sala no encontrada. Escanea el QR otra vez.');
+  if (!room) return json(res, false, 'Sala no encontrada. Escanea el QR otra vez.', { noRoom: true });
 
-  if (p === '/api/state') return send(res, 200, TYPES['.json'], room.state);
+  if (p === '/api/state') return send(res, 200, TYPES['.json'], room.state, { 'Cache-Control': 'no-store' });
   if (p.startsWith('/img/')) {
     const kind = p.slice(5);
     const id = url.searchParams.get(kind === 'face' ? 'racer' : 'name') || '';
@@ -164,8 +178,10 @@ const server = http.createServer((req, res) => {
     const timer = setTimeout(() => { room.pending.delete(id); json(res, false, 'La pantalla no responde'); }, 4000);
     room.pending.set(id, body => { clearTimeout(timer); send(res, 200, TYPES['.json'], body); });
     if (room.ws.readyState === 1) {
+      const cleanParams = new URLSearchParams(url.search);
+      cleanParams.delete('sala');
       room.ws.send(JSON.stringify({
-        t: 'req', id, path: p, query: url.search.slice(1),
+        t: 'req', id, path: p, query: cleanParams.toString(),
         body: req.method === 'POST' ? Buffer.concat(chunks).toString('base64') : ''
       }));
     } else {
@@ -178,7 +194,6 @@ const server = http.createServer((req, res) => {
 
 const wss = new WebSocketServer({ server, path: '/host', maxPayload: 4e6 });
 
-// Mantiene vivos los WebSockets detrás del proxy de Render
 setInterval(() => {
   wss.clients.forEach(ws => {
     if (ws.isAlive === false) return ws.terminate();
