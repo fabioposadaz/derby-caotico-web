@@ -85,13 +85,19 @@ function send(res, code, type, body, extra = {}) {
 }
 const json = (res, ok, msg, extra = {}) => send(res, 200, TYPES['.json'], JSON.stringify({ ok, msg, ...extra }));
 
-function file(res, full, extra = {}) {
+function file(req, res, full, extra = {}) {
   fs.stat(full, (err, stat) => {
     if (err || !stat.isFile()) return send(res, 404, 'text/plain; charset=utf-8', 'No encontrado');
+    const etag = `"${stat.size}-${Math.floor(stat.mtimeMs)}"`;
+    if (req.headers['if-none-match'] === etag) {
+      res.writeHead(304, { ETag: etag, ...extra });
+      return res.end();
+    }
     const ext = path.extname(full);
     res.writeHead(200, {
       'Content-Type': TYPES[ext] || 'application/octet-stream',
       'Content-Length': stat.size,
+      ETag: etag,
       ...extra
     });
     const stream = fs.createReadStream(full);
@@ -122,8 +128,9 @@ const server = http.createServer((req, res) => {
     const full = path.join(PUBLIC, p.endsWith('/') ? p + 'index.html' : p);
     if (!full.startsWith(base)) return send(res, 403, 'text/plain', '');
     if (full !== base + 'index.html') {
-      const cache = p.includes('/Build/') ? { 'Cache-Control': 'public, max-age=86400' } : {};
-      return file(res, full, cache);
+      // no-cache + ETag: si no cambió devuelve 304 (0 bytes), si subiste build nueva descarga al instante
+      const cache = p.includes('/Build/') ? { 'Cache-Control': 'no-cache' } : {};
+      return file(req, res, full, cache);
     }
     return fs.readFile(full, 'utf8', (err, html) => {
       if (err) return send(res, 404, 'text/plain; charset=utf-8', 'No encontrado: falta el build en public/juego');
@@ -142,13 +149,13 @@ const server = http.createServer((req, res) => {
     });
   }
 
-  // Celular: cookie persistente de 4 horas para sobrevivir recargas o cerrar navegador
+  // Celular: cookie persistente de 4 horas
   if (p === '/' || p === '/index.html') {
     const code = (url.searchParams.get('sala') || '').trim().toUpperCase();
     const extra = rooms.has(code)
       ? { 'Set-Cookie': `sala=${code}; Path=/; SameSite=Lax; Max-Age=14400` }
       : {};
-    return file(res, path.join(PUBLIC, 'phone_controller.html'), {
+    return file(req, res, path.join(PUBLIC, 'phone_controller.html'), {
       'Cache-Control': 'no-store, no-cache, must-revalidate',
       ...extra
     });
