@@ -19,13 +19,72 @@ const TYPES = {
   '.unityweb': 'application/octet-stream'
 };
 
-// Hace que el juego ocupe toda la ventana, sin tocar el build de Unity
-const FULL_WINDOW = `<style>
-html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #000; }
-#unity-container { position: fixed !important; inset: 0 !important; transform: none !important; width: 100% !important; height: 100% !important; }
-canvas { position: fixed !important; left: 0 !important; top: 0 !important; width: 100vw !important; height: 100vh !important; max-width: none !important; max-height: none !important; }
+// Fix Unity 6 WebGL JSPI SuspendError en navegadores móviles (debe correr ANTES que Unity)
+const JSPI_FIX = `<script>
+try {
+  if (typeof WebAssembly === 'object') {
+    delete WebAssembly.Suspending;
+    delete WebAssembly.promising;
+  }
+} catch (e) {}
+</script>`;
+
+// Hace que el juego ocupe toda la pantalla y añade botón de pantalla completa horizontal para celular/proyector
+const FULL_WINDOW = `<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<style>
+html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #000; touch-action: manipulation; }
+#unity-container { position: fixed !important; inset: 0 !important; transform: none !important; width: 100vw !important; height: 100vh !important; width: 100dvw !important; height: 100dvh !important; }
+canvas { position: fixed !important; left: 0 !important; top: 0 !important; width: 100% !important; height: 100% !important; max-width: none !important; max-height: none !important; display: block !important; }
 #unity-footer { display: none !important; }
-</style>`;
+#derby-fs-btn {
+  position: fixed; right: 14px; bottom: 14px; z-index: 99999;
+  background: linear-gradient(180deg, #22c55e, #15803d); color: #fff;
+  border: 2px solid #facc15; border-radius: 999px;
+  padding: 10px 16px; font: 700 14px/1.1 system-ui, sans-serif;
+  box-shadow: 0 6px 20px rgba(0,0,0,0.45); cursor: pointer;
+}
+#derby-fs-btn.hidden { display: none !important; }
+</style>
+<script>
+window.addEventListener('DOMContentLoaded', () => {
+  const btn = document.createElement('button');
+  btn.id = 'derby-fs-btn';
+  btn.textContent = '📺 Pantalla completa horizontal';
+  document.body.appendChild(btn);
+
+  let wakeLock = null;
+  async function keepAwake() {
+    try { if ('wakeLock' in navigator) wakeLock = await navigator.wakeLock.request('screen'); } catch {}
+  }
+
+  function kickResize() {
+    [100, 350, 700].forEach(ms => setTimeout(() => window.dispatchEvent(new Event('resize')), ms));
+  }
+
+  function syncBtn() {
+    const isFs = !!(document.fullscreenElement || document.webkitFullscreenElement);
+    btn.classList.toggle('hidden', isFs);
+    kickResize();
+  }
+
+  btn.addEventListener('click', async () => {
+    try {
+      const el = document.documentElement;
+      if (el.requestFullscreen) await el.requestFullscreen();
+      else if (el.webkitRequestFullscreen) await el.webkitRequestFullscreen();
+    } catch {}
+    try {
+      if (screen.orientation && screen.orientation.lock) await screen.orientation.lock('landscape');
+    } catch {}
+    await keepAwake();
+    syncBtn();
+  });
+
+  document.addEventListener('fullscreenchange', syncBtn);
+  document.addEventListener('webkitfullscreenchange', syncBtn);
+  window.addEventListener('orientationchange', kickResize);
+});
+</script>`;
 
 function send(res, code, type, body, extra = {}) {
   res.writeHead(code, { 'Content-Type': type, ...extra });
@@ -65,9 +124,13 @@ const server = http.createServer((req, res) => {
       const cache = p.includes('/Build/') ? { 'Cache-Control': 'public, max-age=86400' } : {};
       return file(res, full, cache);
     }
-    return fs.readFile(full, 'utf8', (err, html) => err
-      ? send(res, 404, 'text/plain; charset=utf-8', 'No encontrado: falta el build en public/juego')
-      : send(res, 200, TYPES['.html'], html.replace('</head>', FULL_WINDOW + '</head>'), { 'Cache-Control': 'no-cache' }));
+    return fs.readFile(full, 'utf8', (err, html) => {
+      if (err) return send(res, 404, 'text/plain; charset=utf-8', 'No encontrado: falta el build en public/juego');
+      const patched = html
+        .replace('<head>', '<head>' + JSPI_FIX)
+        .replace('</head>', FULL_WINDOW + '</head>');
+      return send(res, 200, TYPES['.html'], patched, { 'Cache-Control': 'no-cache' });
+    });
   }
 
   // Celular: el código de sala llega en el QR y queda guardado en una cookie
